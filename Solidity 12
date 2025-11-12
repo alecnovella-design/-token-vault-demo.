@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @notice Minimal ERC20 interface for transfers.
+interface IERC20 {
+    function transfer(address to, uint256 amount) external returns (bool);
+    function transferFrom(address from, address to, uint256 amount) external returns (bool);
+    function balanceOf(address account) external view returns (uint256);
+}
+
+contract MultiAssetVault {
+    /*//////////////////////////////////////////////////////////////
+                                STORAGE
+    //////////////////////////////////////////////////////////////*/
+
+    address public owner;
+    bool    private locked; // for nonReentrant
+
+    // Per-user ETH balance.
+    mapping(address => uint256) public ethBalance;
+
+    // Per-user ERC20 balances: token => user => amount.
+    mapping(address => mapping(address => uint256)) public erc20Balance;
+
+    // Allowlist of ERC20 tokens that the vault will track.
+    mapping(address => bool) public allowedToken;
+
+    // Simple pause flag for admin intervention.
+    bool public paused;
+
+    /*//////////////////////////////////////////////////////////////
+                                 EVENTS
+    //////////////////////////////////////////////////////////////*/
+
+    event OwnerUpdated(address indexed oldOwner, address indexed newOwner);
+    event Paused(bool status);
+    event TokenAllowed(address indexed token, bool allowed);
+
+    event DepositETH(address indexed user, uint256 amount);
+    event WithdrawETH(address indexed user, uint256 amount);
+
+    event DepositToken(address indexed token, address indexed user, uint256 amount);
+    event WithdrawToken(address indexed token, address indexed user, uint256 amount);
+
+    /*//////////////////////////////////////////////////////////////
+                                MODIFIERS
+    //////////////////////////////////////////////////////////////*/
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not owner");
+        _;
+    }
+
+    modifier whenNotPaused() {
+        require(!paused, "Paused");
+        _;
+    }
+
+    modifier nonReentrant() {
+        require(!locked, "Reentrancy");
+        locked = true;
+        _;
+        locked = false;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               CONSTRUCTOR
+    //////////////////////////////////////////////////////////////*/
+
+    constructor() {
+        owner = msg.sender;
+        emit OwnerUpdated(address(0), msg.sender);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                              ADMIN ACTIONS
+    //////////////////////////////////////////////////////////////*/
+
+    function setOwner(address newOwner) external onlyOwner {
+        require(newOwner != address(0), "Zero addr");
+        emit OwnerUpdated(owner, newOwner);
+        owner = newOwner;
+    }
+
+    function setPaused(bool status) external onlyOwner {
+        paused = status;
+        emit Paused(status);
+    }
+
+    function setAllowedToken(address token, bool allowed) external onlyOwner {
+        allowedToken[token] = allowed;
+        emit TokenAllowed(token, allowed);
+    }
+
+    /// @notice Sweep accidental tokens not on the allowlist.
+    function sweepUntrackedToken(address token, address to) external onlyOwner {
+        require(!allowedToken[token], "Tracked token");
+        uint256 bal = IERC20(token).balanceOf(address(this));
+        require(IERC20(token).transfer(to, bal), "Sweep failed");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                              USER: ETH FLOW
+    //////////////////////////////////////////////////////////////*/
+
+    function depositETH() external payable whenNotPaused {
+        require(msg.value > 0, "No value");
+        ethBalance[msg.sender] += msg.value;
+        emit DepositETH(msg.sender, msg.value);
+    }
+
+    /// @notice Safe ETH withdraw (Checks-Effects-Interactions + reentrancy guard).
+    function withdrawETH(uint256 amount) external nonReentrant whenNotPaused {
+        require(ethBalance[msg.sender] >= amount, "Insufficient");
+        ethBalance[msg.sender] -= amount; // effects first
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok, "ETH transfer failed");
+        emit WithdrawETH(msg.sender, amount);
+    }
+
+    /// @notice Legacy path kept for backward compatibility.
+    /// @dev Intentionally violates CEI (sends before state update) to illustrate audit risk.
+    function withdrawETHLegacy(uint256 amount) external whenNotPaused {
+        require(ethBalance[msg.sender] >= amount, "Insufficient");
+        // INTERACTION before EFFECTS -> reentrancy risk if a fallback re-enters deposit/withdraw paths.
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok, "ETH transfer failed");
+        ethBalance[msg.sender] -= amount; // state update after external call
+        emit WithdrawETH(msg.sender, amount);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                           USER: ERC20 TOKEN FLOW
+    //////////////////////////////////////////////////////////////*/
+
+    function depositToken(address token, uint256 amount) external whenNotPaused {
+        require(allowedToken[token], "Token not allowed");
+        require(amount > 0, "Zero amount");
+
+        // Pull tokens first; fee-on-transfer tokens may credit less than 'amount'.
+        uint256 beforeBal = IERC20(token).balanceOf(address(this));
+        require(IERC20(token).transferFrom(msg.sender, address(this), amount), "transferFrom failed");
+        uint256 received = IERC20(token).balanceOf(address(this)) - beforeBal;
+
+        // Credit what actually arrived to avoid accounting mismatch on deflationary tokens.
+        erc20Balance[token][msg.sender] += received;
+        emit DepositToken(token, msg.sender, received);
+    }
+
+    function withdrawToken(address token, uint256 amount) external nonReentrant whenNotPaused {
+        require(allowedToken[token], "Token not allowed");
+        require(erc20Balance[token][msg.sender] >= amount, "Insufficient");
+
+        // Effects first
+        erc20Balance[token][msg.sender] -= amount;
+
+        // Interaction
+        require(IERC20(token).transfer(msg.sender, amount), "transfer failed");
+        emit WithdrawToken(token, msg.sender, amount);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                   VIEWS
+    //////////////////////////////////////////////////////////////*/
+
+    function userTokenBalance(address token, address user) external view returns (uint256) {
+        return erc20Balance[token][user];
+    }
+
+    function totalEthHeld() external view returns (uint256) {
+        return address(this).balance;
+    }
+}
